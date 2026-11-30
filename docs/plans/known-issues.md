@@ -20,6 +20,9 @@ remove an entry in the change that fixes it.
 | 11 | render | Own photos (inbox) have messy backgrounds next to clean packshots | Optional background removal (e.g. `rembg`) when saving from the inbox |
 | 12 | auth | CIMD documents are only accepted from a fixed list of AI-client domains | If a client publishes its metadata elsewhere, login fails with "client not found"; extend `CIMD_TRUSTED_DOMAINS` |
 | 13 | web ui | No paging: the page loads every item at once | Fine for hundreds of items with lazy-loaded photos; add paging if it gets slow |
+| 14 | importer | `public_client` sets httpx's private `AsyncHTTPTransport._pool` to install the guarded network backend | httpx has no public hook; `test_public_client_refuses_local_addresses` fails if an httpx upgrade breaks it |
+| 15 | importer | Headless Chromium's non-HTTP channels (WebRTC/STUN, WebTransport) aren't routed through the guard | Only reachable by page JavaScript in the browser fallback; disable with Chromium flags if it matters |
+| 16 | importer | Links to pages on the home network (e.g. a NAS) can't be imported | By design (SSRF guard); create the item in the web UI and add photos by hand |
 
 ## Ideas (not planned)
 

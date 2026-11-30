@@ -62,6 +62,7 @@ Also enforced by `scripts/check_architecture.py` (`THIRD_PARTY`).
 | `pydantic` | `server`, `auth` | Tool parameter schemas; validating client metadata documents. |
 | `uvicorn` | `cli` | Process concerns only. |
 | `httpx` | `weather`, `importer`, `auth`, `server` | Network I/O is visible in exactly these places. `auth` fetches client metadata documents from trusted domains only; `server` only catches errors. |
+| `httpcore` | `importer` | Its network backend is how `importer.public_client` connects only to the public addresses it checked. |
 | `playwright` | `importer` | Optional extra (`--extra browser`), imported lazily. |
 | `PIL`, `pillow_heif` | `render`, `importer`, `demo` | Image work. `pillow_heif` registers once in `render`. |
 | `yaml` | `catalog` | The folder format belongs to the catalog. |

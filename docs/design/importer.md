@@ -24,6 +24,10 @@ arrive pre-extracted from the iPhone share sheet, which avoids bot blocking.
   JPEG ≤ 1600 px.
 - `normalise_url(url)`: keeps only `c`, `color`, `colour`, `size` query params.
 - `image_bytes_to_jpeg(data)`: used by the inbox upload route.
+- `public_client(**kwargs) -> httpx.AsyncClient`: only connects to public
+  internet addresses (see Constraints). `is_public_ip`, `public_address`,
+  `check_link`, `browser_request` (the Playwright route handler) and
+  `BlockedAddress` belong to the same guard.
 
 ## Implementation files
 
@@ -47,12 +51,34 @@ arrive pre-extracted from the iPhone share sheet, which avoids bot blocking.
 - `material` holds the fabric type the heuristics recognise (corduroy, wool);
   the page's raw composition goes to `composition`.
 - At most 25 links per `import_links` tool call (keeps tool latency sane).
+- **Links are untrusted** (they come from chat, where a page or email can
+  inject them), so the importer must never reach this machine, the home network
+  or the tailnet (SSRF):
+  - only `http`/`https` links with a host (`check_link`); `file://` and the
+    like are refused before anything runs, so they can't reach Chromium;
+  - every connection goes through `public_client`: its httpcore network backend
+    resolves the host, refuses it unless **every** address is globally routable
+    (`is_public_ip`: no loopback, private, link-local, CGNAT/Tailscale
+    `100.64/10`, multicast, IPv4-mapped tricks) and connects to the exact
+    address it checked, so DNS rebinding can't swap it. Redirect hops are new
+    connections and are checked the same way. `trust_env=False`: an environment
+    proxy would connect unchecked;
+  - a refusal ends the import with that message; it never falls back to Chromium;
+  - headless Chromium makes no connections of its own: every request goes
+    through `browser_request` and `public_client`, which follows redirects
+    itself and hands the browser only the final response (Chromium follows a
+    redirect it is given without asking the route handler). Service workers and
+    WebSockets are blocked because they bypass routing.
 
 ## Tests
 
 - `tests/test_importer.py`: Mango variant by colour code, Zalando OpenGraph,
   URL normalisation, share-sheet payload import with download mocked, dedupe,
-  fetch error reporting.
+  fetch error reporting, and the network guard: address classification,
+  DNS answers that mix public and private, local URLs refused without a browser
+  fallback, non-http links, the route handler, and a real-Chromium test where a
+  page tries image, `fetch`, iframe and top-level redirects to a 'LAN' server
+  (skipped without a Chromium binary).
 
 ## Non-goals
 

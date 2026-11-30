@@ -5,14 +5,22 @@ It tries a plain request first and falls back to headless Chromium
 (`uv sync --extra browser`) when the page is blocked or rendered by JavaScript.
 Pages can also arrive pre-extracted from the iPhone share sheet (see
 docs/SHORTCUTS.md), which sidesteps blocking entirely.
+
+Links come from chat, so they are untrusted: every connection (plain fetch,
+redirects, images, and each request headless Chromium makes) goes through
+`public_client`, which only connects to public internet addresses. A link can't
+make this home server reach itself, the home network or the tailnet.
 """
 
 from __future__ import annotations
 
+import asyncio
 import io
+import ipaddress
 import json
 import logging
 import re
+import socket
 import tempfile
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
@@ -20,6 +28,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urljoin, urlparse, urlunparse
 
+import httpcore
 import httpx
 from PIL import Image
 
@@ -278,15 +287,136 @@ def parts_from_payload(payload: dict[str, Any]) -> PageParts:
     )
 
 
+# ---------------------------------------------------------------- network guard
+
+
+class BlockedAddress(httpcore.ConnectError):
+    """The link leads to this machine, the home network, the tailnet or another non-public address."""
+
+
+def is_public_ip(value: str) -> bool:
+    """True only for globally routable unicast addresses (not loopback, LAN, link-local, CGNAT/Tailscale…)."""
+    try:
+        ip = ipaddress.ip_address(value.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return ip.is_global and not ip.is_multicast
+
+
+async def public_address(host: str, port: int, timeout: float | None = None) -> str:
+    """Resolve `host` and return the address to connect to; BlockedAddress unless every answer is public."""
+    host = host.strip("[]")
+    try:
+        infos = await asyncio.wait_for(
+            asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM), timeout or 10
+        )
+    except (OSError, TimeoutError) as exc:
+        raise httpcore.ConnectError(f"couldn't resolve {host}") from exc
+    addresses = list(dict.fromkeys(str(info[4][0]) for info in infos))
+    if not addresses or not all(is_public_ip(a) for a in addresses):
+        raise BlockedAddress(f"{host} is not a public internet address; only shop pages on the internet can be imported")
+    return addresses[0]
+
+
+class _PublicOnlyBackend(httpcore.AsyncNetworkBackend):
+    """Resolves each host itself and connects to the exact address it checked, so a
+    DNS answer can't change between the check and the connection (DNS rebinding).
+    TLS still verifies the certificate against the hostname."""
+
+    def __init__(self) -> None:
+        self._inner = httpcore.AnyIOBackend()
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        address = await public_address(host, port, timeout)
+        return await self._inner.connect_tcp(address, port, timeout=timeout, local_address=local_address,
+                                             socket_options=socket_options)
+
+    async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+        raise BlockedAddress("unix sockets can't be imported")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+def public_client(**kwargs: Any) -> httpx.AsyncClient:
+    """An httpx client that can only reach public internet addresses (redirects included).
+
+    `trust_env=False`: a proxy from the environment would make the connection for us, unchecked.
+    """
+    transport = httpx.AsyncHTTPTransport(trust_env=False)
+    # httpx has no public hook for the network backend; tests/test_importer.py fails if this stops working.
+    transport._pool = httpcore.AsyncConnectionPool(ssl_context=httpx.create_ssl_context(), network_backend=_PublicOnlyBackend())
+    return httpx.AsyncClient(transport=transport, trust_env=False, **kwargs)
+
+
+def _blocked(exc: BaseException) -> BlockedAddress | None:
+    while exc is not None:
+        if isinstance(exc, BlockedAddress):
+            return exc
+        exc = exc.__cause__ or exc.__context__
+    return None
+
+
+def check_link(url: str) -> None:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("only http(s) links to shop pages can be imported")
+
+
+# Response headers that describe the transfer, not the content (httpx already decoded the body).
+_TRANSFER_HEADERS = {"content-encoding", "content-length", "transfer-encoding", "connection", "keep-alive"}
+# Request headers httpx sets itself (Accept-Encoding: so it only gets encodings it can decode).
+_OWN_REQUEST_HEADERS = {"host", "content-length", "connection", "accept-encoding"}
+
+
+async def browser_request(route: Any, client: httpx.AsyncClient) -> None:
+    """Playwright route handler: make the browser's request through `client`.
+
+    Redirects are followed here, through the guard, and the browser only gets the final response:
+    a redirect handed to Chromium is followed by Chromium itself without passing this handler.
+    """
+    request = route.request
+    try:
+        headers = {k: v for k, v in (await request.all_headers()).items() if k.lower() not in _OWN_REQUEST_HEADERS}
+        resp = await client.request(request.method, request.url, headers=headers,
+                                    content=request.post_data_buffer, follow_redirects=True)
+    except Exception as exc:  # includes non-http(s) schemes (httpx.UnsupportedProtocol)
+        reason = "blockedbyclient" if _blocked(exc) or isinstance(exc, httpx.UnsupportedProtocol) else "failed"
+        log.info("browser request to %s refused (%s: %s)", request.url, type(exc).__name__, exc)
+        try:
+            await route.abort(reason)
+        except Exception:
+            pass  # page already gone
+        return
+    out: dict[str, str] = {}
+    for key, value in resp.headers.multi_items():
+        key = key.lower()
+        if key not in _TRANSFER_HEADERS and not (key == "location" and resp.is_redirect):
+            out[key] = f"{out[key]}\n{value}" if key in out else value
+    try:
+        await route.fulfill(status=resp.status_code, headers=out, body=resp.content)
+    except Exception:
+        pass  # page already gone
+
+
+async def _no_websocket(ws: Any) -> None:
+    await ws.close()
+
+
 # ---------------------------------------------------------------- fetching
 
 
 async def fetch_html(url: str, chromium: str | None = None) -> str:
     """Plain HTTP first; headless Chromium if that's blocked or yields no product."""
+    check_link(url)
     error: str | None = None
+    page_url = url  # the browser opens the page the redirects led to, so its relative links resolve
     try:
-        async with httpx.AsyncClient(headers=HEADERS, follow_redirects=True, timeout=25) as client:
+        async with public_client(headers=HEADERS, follow_redirects=True, timeout=25) as client:
             resp = await client.get(url)
+        page_url = str(resp.url)
         if resp.status_code == 200:
             html = resp.text
             if parse_product(html, str(resp.url)).usable:
@@ -295,18 +425,24 @@ async def fetch_html(url: str, chromium: str | None = None) -> str:
         else:
             error = f"HTTP {resp.status_code}"
     except httpx.HTTPError as exc:
+        if blocked := _blocked(exc):
+            raise ValueError(str(blocked)) from None  # the browser would be refused too
         error = f"{type(exc).__name__}: {exc}"
     log.info("plain fetch of %s failed (%s); trying headless browser", url, error)
     try:
         from playwright.async_api import async_playwright
     except ImportError:
         raise RuntimeError(f"{error}; install the browser extra (uv sync --extra browser) to fetch pages like a real browser") from None
-    async with async_playwright() as pw:
+    async with async_playwright() as pw, public_client(timeout=25) as client:
         browser = await pw.chromium.launch(headless=True, executable_path=chromium or None)
         try:
-            context = await browser.new_context(user_agent=BROWSER_UA, locale="sv-SE", viewport={"width": 1280, "height": 900})
+            # Service workers would fetch outside the route handler, so they are off.
+            context = await browser.new_context(user_agent=BROWSER_UA, locale="sv-SE", viewport={"width": 1280, "height": 900},
+                                                service_workers="block")
+            await context.route("**/*", lambda route: browser_request(route, client))
+            await context.route_web_socket("**/*", _no_websocket)
             page = await context.new_page()
-            await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            await page.goto(page_url, wait_until="domcontentloaded", timeout=45000)
             await page.wait_for_timeout(2500)
             return await page.content()
         finally:
@@ -315,7 +451,7 @@ async def fetch_html(url: str, chromium: str | None = None) -> str:
 
 async def download_images(urls: list[str], referer: str, dest: Path, limit: int = MAX_PHOTOS) -> list[Path]:
     saved: list[Path] = []
-    async with httpx.AsyncClient(
+    async with public_client(
         headers={**HEADERS, "Referer": referer, "Accept": "image/avif,image/webp,image/*,*/*;q=0.8"},
         follow_redirects=True,
         timeout=25,
@@ -359,6 +495,10 @@ async def import_url(
     extra: dict[str, Any] | None = None,
 ) -> ImportResult:
     """Import one product link. `payload` = page data from the share sheet."""
+    try:
+        check_link(url)
+    except ValueError as exc:
+        return ImportResult(url, error=str(exc))
     clean = normalise_url(url)
     for item in catalog.items(include_inactive=True):
         if item.get("source_url") and normalise_url(str(item.get("source_url"))) == clean:

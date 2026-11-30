@@ -33,6 +33,7 @@ THIRD_PARTY: dict[str, set[str]] = {
     "uvicorn": {"cli"},
     "pydantic": {"server", "auth"},
     "httpx": {"weather", "importer", "auth", "server"},
+    "httpcore": {"importer"},
     "playwright": {"importer"},
     "PIL": {"render", "importer", "demo"},
     "pillow_heif": {"render"},
